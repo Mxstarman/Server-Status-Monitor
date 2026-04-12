@@ -1,21 +1,24 @@
 // ============================================================
 // Minecraft Server Status Discord Bot
-// Uses discord.js v14 + mcstatus.io API + Express keep-alive
+// Uses discord.js v14 + direct TCP ping + Express keep-alive
 // ============================================================
 
 const { Client, GatewayIntentBits, EmbedBuilder } = require('discord.js');
-const axios = require('axios');
 const express = require('express');
+const { getMinecraftStatus } = require('./minecraft-ping');
 
 // ── Configuration ────────────────────────────────────────────
 // All sensitive values come from environment variables (Replit Secrets).
-// Set these in the Replit Secrets tab:
 //   DISCORD_BOT_TOKEN   — your bot token from discord.com/developers/applications
 //   DISCORD_CHANNEL_ID  — right-click a channel → Copy Channel ID
 //   MINECRAFT_SERVER_IP — e.g. play.example.com or play.example.com:25565
 const BOT_TOKEN        = process.env.DISCORD_BOT_TOKEN;
 const CHANNEL_ID       = process.env.DISCORD_CHANNEL_ID;
 const MINECRAFT_SERVER = process.env.MINECRAFT_SERVER_IP;
+
+// Parse host and port from "host:port" or just "host"
+const [MC_HOST, MC_PORT_STR] = MINECRAFT_SERVER.split(':');
+const MC_PORT = MC_PORT_STR ? parseInt(MC_PORT_STR, 10) : 25565;
 
 // How often (ms) to refresh the embed — 30 seconds
 const UPDATE_INTERVAL_MS = 30_000;
@@ -42,27 +45,6 @@ const client = new Client({
 // We store the single status message here so we can edit it instead
 // of sending a new one every update.
 let statusMessage = null;
-
-// ── Fetch Minecraft server status ────────────────────────────
-// Uses the free mcstatus.io API — no API key needed.
-async function fetchMinecraftStatus() {
-  try {
-    const url = `https://api.mcstatus.io/v2/status/java/${encodeURIComponent(MINECRAFT_SERVER)}`;
-    const { data } = await axios.get(url, { timeout: 10_000 });
-
-    return {
-      online: data.online === true,
-      players: {
-        current: data.players?.online ?? 0,
-        max:     data.players?.max    ?? 0,
-      },
-    };
-  } catch (err) {
-    // Network error or API failure — report server as offline, don't crash.
-    console.error('Failed to fetch Minecraft status:', err.message);
-    return { online: false, players: { current: 0, max: 0 } };
-  }
-}
 
 // ── Build the status embed ────────────────────────────────────
 function buildEmbed(status) {
@@ -96,14 +78,16 @@ function buildEmbed(status) {
 
 // ── Update (or create) the status message ────────────────────
 async function updateStatus() {
-  const status = await fetchMinecraftStatus();
+  // Direct TCP ping to the Minecraft server — no external API
+  const status = await getMinecraftStatus(MC_HOST, MC_PORT);
   const embed  = buildEmbed(status);
+
+  console.log(`[${new Date().toISOString()}] Ping result — ${status.online ? 'Online' : 'Offline'} | players: ${status.players.current}/${status.players.max}`);
 
   try {
     if (statusMessage) {
       // Edit the existing message — no spam, same message forever.
       await statusMessage.edit({ embeds: [embed] });
-      console.log(`[${new Date().toISOString()}] Embed updated — ${status.online ? 'Online' : 'Offline'} | ${status.players.current}/${status.players.max}`);
     } else {
       // First run: find or send the message.
       const channel = await client.channels.fetch(CHANNEL_ID);
@@ -113,7 +97,7 @@ async function updateStatus() {
       }
 
       // Try to find an existing bot message to reuse.
-      const fetched = await channel.messages.fetch({ limit: 20 });
+      const fetched  = await channel.messages.fetch({ limit: 20 });
       const existing = fetched.find(
         (m) => m.author.id === client.user.id && m.embeds.length > 0,
       );
@@ -137,6 +121,7 @@ async function updateStatus() {
 // ── Bot ready ────────────────────────────────────────────────
 client.once('ready', async () => {
   console.log(`Bot is ready — logged in as ${client.user.tag}`);
+  console.log(`Pinging Minecraft server: ${MC_HOST}:${MC_PORT}`);
 
   // Run immediately on startup, then every UPDATE_INTERVAL_MS.
   await updateStatus();
