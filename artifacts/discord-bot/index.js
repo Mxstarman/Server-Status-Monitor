@@ -1,106 +1,168 @@
 // ============================================================
 // Minecraft Server Status Discord Bot
-// Uses discord.js v14 + direct TCP ping + Express keep-alive
+// discord.js v14 + direct TCP/UDP ping + Express keep-alive
 // ============================================================
 
 const { Client, GatewayIntentBits, EmbedBuilder } = require('discord.js');
 const express = require('express');
-const { getMinecraftStatus } = require('./minecraft-ping');
+const { getJavaStatus, getBedrockStatus } = require('./minecraft-ping');
 
-// ── Configuration ────────────────────────────────────────────
-// All sensitive values come from environment variables (Replit Secrets).
-//   DISCORD_BOT_TOKEN   — your bot token from discord.com/developers/applications
-//   DISCORD_CHANNEL_ID  — right-click a channel → Copy Channel ID
-//   MINECRAFT_SERVER_IP — e.g. play.example.com or play.example.com:25565
+// ── Configuration ─────────────────────────────────────────────
 const BOT_TOKEN        = process.env.DISCORD_BOT_TOKEN;
 const CHANNEL_ID       = process.env.DISCORD_CHANNEL_ID;
 const MINECRAFT_SERVER = process.env.MINECRAFT_SERVER_IP;
 
-// Parse host and port from "host:port" or just "host"
+// Parse "host:port" or plain "host"
 const [MC_HOST, MC_PORT_STR] = MINECRAFT_SERVER.split(':');
-const MC_PORT = MC_PORT_STR ? parseInt(MC_PORT_STR, 10) : 25565;
+const MC_PORT    = MC_PORT_STR ? parseInt(MC_PORT_STR, 10) : 25565;
+// Bedrock typically runs on port 19132 on the same host
+const MC_PORT_BE = 19132;
 
-// How often (ms) to refresh the embed — 30 seconds
+// Refresh interval: 30 seconds
 const UPDATE_INTERVAL_MS = 30_000;
 
-// ── Express keep-alive server ────────────────────────────────
-// A tiny HTTP server so UptimeRobot can ping this URL and keep
-// the Replit project alive 24/7.
-const app = express();
+// ── Express keep-alive ────────────────────────────────────────
+const app  = express();
 const PORT = process.env.PORT || 3000;
 
-app.get('/', (_req, res) => {
-  res.send('Bot is alive!');
-});
-
-app.listen(PORT, () => {
-  console.log(`Keep-alive server listening on port ${PORT}`);
-});
+app.get('/', (_req, res) => res.send('Bot is alive!'));
+app.listen(PORT, () => console.log(`Keep-alive server on port ${PORT}`));
 
 // ── Discord client ────────────────────────────────────────────
-const client = new Client({
-  intents: [GatewayIntentBits.Guilds],
-});
+const client = new Client({ intents: [GatewayIntentBits.Guilds] });
 
-// We store the single status message here so we can edit it instead
-// of sending a new one every update.
-let statusMessage = null;
+let statusMessage   = null;  // the one embed message we reuse forever
+let wasOnline       = null;  // tracks previous online state for restart detection
+let serverUpSince   = null;  // Date when server last came (back) online
 
-// ── Build the status embed ────────────────────────────────────
-function buildEmbed(status) {
-  const isOnline = status.online;
+// ── Build embed ───────────────────────────────────────────────
+function buildEmbed(java, bedrock) {
+  const isOnline  = java.online;
+  const isBedrock = bedrock.online;
 
-  return new EmbedBuilder()
-    .setTitle('Minecraft Server Status')
-    .setColor(isOnline ? 0x57f287 : 0xed4245) // green : red
+  // Determine server type label
+  let serverType;
+  if (isOnline && isBedrock)       serverType = '☕ Java  +  📱 Bedrock';
+  else if (isOnline)               serverType = '☕ Java Edition';
+  else if (isBedrock)              serverType = '📱 Bedrock Edition';
+  else                             serverType = 'Unknown';
+
+  // Active source for player data
+  const src = isOnline ? java : (isBedrock ? bedrock : java);
+
+  // Player list (Java only — Bedrock doesn't expose names via ping)
+  const playerNames = java.playerList ?? [];
+  let playersValue;
+  if (!isOnline) {
+    playersValue = '*Offline*';
+  } else if (playerNames.length > 0) {
+    // Show up to 20 names to stay within Discord's field limit
+    const shown = playerNames.slice(0, 20).map((n) => `\`${n}\``).join(', ');
+    const extra = playerNames.length > 20 ? ` +${playerNames.length - 20} more` : '';
+    playersValue = `${shown}${extra}`;
+  } else {
+    playersValue = '*No players online*';
+  }
+
+  // Up-since field
+  let upSinceValue = '*N/A*';
+  if (serverUpSince) {
+    // Discord <t:unix:R> gives a relative timestamp ("3 minutes ago")
+    const unixSec = Math.floor(serverUpSince.getTime() / 1000);
+    upSinceValue = `<t:${unixSec}:f>  (<t:${unixSec}:R>)`;
+  }
+
+  const embed = new EmbedBuilder()
+    .setTitle('🌐  Minecraft Server Status')
+    .setColor(isOnline || isBedrock ? 0x57f287 : 0xed4245)
     .addFields(
       {
         name:   'Status',
-        value:  isOnline ? '🟢 Online' : '🔴 Offline',
+        value:  isOnline || isBedrock ? '🟢 Online' : '🔴 Offline',
         inline: true,
       },
       {
         name:   'Players',
-        value:  isOnline
-          ? `${status.players.current} / ${status.players.max}`
-          : 'N/A',
+        value:  (isOnline || isBedrock)
+          ? `**${src.players.current}** / ${src.players.max}`
+          : '*N/A*',
         inline: true,
       },
       {
-        name:   'Server',
-        value:  MINECRAFT_SERVER,
-        inline: false,
+        name:   'Server Type',
+        value:  (isOnline || isBedrock) ? serverType : '*N/A*',
+        inline: true,
+      },
+      {
+        name:   'Version',
+        value:  (isOnline && java.version) ? `\`${java.version}\``
+              : (isBedrock && bedrock.version) ? `\`${bedrock.version}\``
+              : '*N/A*',
+        inline: true,
+      },
+      {
+        name:   'Latest Restart / Up Since',
+        value:  upSinceValue,
+        inline: true,
+      },
+      {
+        name:   'Server Address',
+        value:  `\`${MINECRAFT_SERVER}\``,
+        inline: true,
       },
     )
-    .setFooter({ text: 'Auto-updating system' })
+    .setFooter({ text: 'Auto-updating every 30s' })
     .setTimestamp();
+
+  // Only add player list field when there's something meaningful to show
+  if (isOnline) {
+    embed.addFields({
+      name:  `Online Players (${java.players.current})`,
+      value: playersValue,
+    });
+  }
+
+  return embed;
 }
 
 // ── Update (or create) the status message ────────────────────
 async function updateStatus() {
-  // Direct TCP ping to the Minecraft server — no external API
-  const status = await getMinecraftStatus(MC_HOST, MC_PORT);
-  const embed  = buildEmbed(status);
+  // Ping Java and Bedrock simultaneously
+  const [java, bedrock] = await Promise.all([
+    getJavaStatus(MC_HOST, MC_PORT),
+    getBedrockStatus(MC_HOST, MC_PORT_BE),
+  ]);
 
-  console.log(`[${new Date().toISOString()}] Ping result — ${status.online ? 'Online' : 'Offline'} | players: ${status.players.current}/${status.players.max}`);
+  const nowOnline = java.online || bedrock.online;
+
+  // Track server up-since: set when coming online after being offline (or on first run)
+  if (nowOnline && !wasOnline) {
+    serverUpSince = new Date();
+    console.log(`Server came online at ${serverUpSince.toISOString()}`);
+  } else if (!nowOnline) {
+    // Server went offline — clear up-since so it refreshes on next restart
+    serverUpSince = null;
+  }
+  wasOnline = nowOnline;
+
+  const embed = buildEmbed(java, bedrock);
+
+  console.log(
+    `[${new Date().toISOString()}] Java: ${java.online ? `Online ${java.players.current}/${java.players.max} — v${java.version}` : 'Offline'} | ` +
+    `Bedrock: ${bedrock.online ? `Online ${bedrock.players.current}/${bedrock.players.max}` : 'Offline'} | ` +
+    `Players: [${(java.playerList ?? []).join(', ') || 'none'}]`,
+  );
 
   try {
     if (statusMessage) {
-      // Edit the existing message — no spam, same message forever.
       await statusMessage.edit({ embeds: [embed] });
     } else {
-      // First run: find or send the message.
       const channel = await client.channels.fetch(CHANNEL_ID);
-      if (!channel) {
-        console.error('Channel not found! Check DISCORD_CHANNEL_ID.');
-        return;
-      }
+      if (!channel) { console.error('Channel not found — check DISCORD_CHANNEL_ID'); return; }
 
-      // Try to find an existing bot message to reuse.
+      // Reuse an existing bot embed if found
       const fetched  = await channel.messages.fetch({ limit: 20 });
-      const existing = fetched.find(
-        (m) => m.author.id === client.user.id && m.embeds.length > 0,
-      );
+      const existing = fetched.find((m) => m.author.id === client.user.id && m.embeds.length > 0);
 
       if (existing) {
         statusMessage = existing;
@@ -112,24 +174,23 @@ async function updateStatus() {
       }
     }
   } catch (err) {
-    // If message was deleted or something went wrong, reset so we create a new one.
     console.error('Error updating embed:', err.message);
-    statusMessage = null;
+    statusMessage = null; // reset so we create a fresh one next cycle
   }
 }
 
-// ── Bot ready ────────────────────────────────────────────────
+// ── Bot ready ─────────────────────────────────────────────────
 client.once('ready', async () => {
   console.log(`Bot is ready — logged in as ${client.user.tag}`);
-  console.log(`Pinging Minecraft server: ${MC_HOST}:${MC_PORT}`);
+  console.log(`Java target : ${MC_HOST}:${MC_PORT}`);
+  console.log(`Bedrock target: ${MC_HOST}:${MC_PORT_BE}`);
 
-  // Run immediately on startup, then every UPDATE_INTERVAL_MS.
   await updateStatus();
   setInterval(updateStatus, UPDATE_INTERVAL_MS);
 });
 
-// ── Login ─────────────────────────────────────────────────────
+// ── Login ──────────────────────────────────────────────────────
 client.login(BOT_TOKEN).catch((err) => {
-  console.error('Failed to log in to Discord:', err.message);
+  console.error('Failed to log in:', err.message);
   process.exit(1);
 });
