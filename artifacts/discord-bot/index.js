@@ -15,8 +15,8 @@ const MINECRAFT_SERVER = process.env.MINECRAFT_SERVER_IP;
 // Parse "host:port" or plain "host"
 const [MC_HOST, MC_PORT_STR] = MINECRAFT_SERVER.split(':');
 const MC_PORT    = MC_PORT_STR ? parseInt(MC_PORT_STR, 10) : 25565;
-// Bedrock typically runs on port 19132 on the same host
-const MC_PORT_BE = 19132;
+// Geyser on Aternos shares the same port as Java (both TCP + UDP on one port)
+const MC_PORT_BE = MC_PORT;
 
 // Refresh interval: 30 seconds
 const UPDATE_INTERVAL_MS = 30_000;
@@ -34,6 +34,23 @@ const client = new Client({ intents: [GatewayIntentBits.Guilds] });
 let statusMessage   = null;  // the one embed message we reuse forever
 let wasOnline       = null;  // tracks previous online state for restart detection
 let serverUpSince   = null;  // Date when server last came (back) online
+
+// ── Uptime helper ─────────────────────────────────────────────
+// Returns a human-readable duration string like "2h 15m 30s"
+function formatUptime(since) {
+  if (!since) return null;
+  const totalSec = Math.floor((Date.now() - since.getTime()) / 1000);
+  const d = Math.floor(totalSec / 86400);
+  const h = Math.floor((totalSec % 86400) / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const parts = [];
+  if (d > 0) parts.push(`${d}d`);
+  if (h > 0) parts.push(`${h}h`);
+  if (m > 0) parts.push(`${m}m`);
+  parts.push(`${s}s`);
+  return parts.join(' ');
+}
 
 // ── Build embed ───────────────────────────────────────────────
 function buildEmbed(java, bedrock) {
@@ -64,12 +81,13 @@ function buildEmbed(java, bedrock) {
     playersValue = '*No players online*';
   }
 
-  // Up-since field
+  // Uptime field — shows both a live duration counter and the exact timestamp
   let upSinceValue = '*N/A*';
   if (serverUpSince) {
-    // Discord <t:unix:R> gives a relative timestamp ("3 minutes ago")
-    const unixSec = Math.floor(serverUpSince.getTime() / 1000);
-    upSinceValue = `<t:${unixSec}:f>  (<t:${unixSec}:R>)`;
+    const unixSec  = Math.floor(serverUpSince.getTime() / 1000);
+    const duration = formatUptime(serverUpSince);
+    // e.g. "⏱ 2h 15m 30s  (since Apr 12, 2026 20:59)"
+    upSinceValue = `⏱ **${duration}**\nSince <t:${unixSec}:f>`;
   }
 
   const embed = new EmbedBuilder()
@@ -101,7 +119,7 @@ function buildEmbed(java, bedrock) {
         inline: true,
       },
       {
-        name:   'Latest Restart / Up Since',
+        name:   'Uptime',
         value:  upSinceValue,
         inline: true,
       },
